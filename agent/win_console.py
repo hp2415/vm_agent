@@ -7,6 +7,7 @@ import logging
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -225,11 +226,14 @@ def release_console() -> bool:
 
 
 def _agent_log_path() -> str:
+    """静默子进程的 stderr 也落到当天那份日志里。"""
+    from agent.log_setup import active_log_path
+
     if getattr(sys, "frozen", False):
-        root = os.path.dirname(os.path.abspath(sys.executable))
+        root = Path(sys.executable).resolve().parent
     else:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(root, "agent.log")
+        root = Path(__file__).resolve().parents[1]
+    return str(active_log_path(root / "logs", "agent"))
 
 
 def _parent_is_explorer() -> bool:

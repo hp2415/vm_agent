@@ -9,4 +9,8 @@ build/
 dist/
 *.spec
 
+# 运行日志
+logs/
+*.log
+
 tightvnc*

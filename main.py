@@ -150,36 +150,39 @@ def _tell(msg: str) -> None:
     user32.MessageBoxW(None, msg, "VM Agent", 0x00010040)
 
 
+_fault_file = None
+
+
 def _setup_logging() -> None:
-    root = logging.getLogger()
-    root.setLevel(logging.INFO)
-    if stream_log_enabled():
-        stream = logging.StreamHandler()
-        stream.setFormatter(
-            logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
-        )
-        root.addHandler(stream)
-    _install_crash_log()
+    from agent.log_setup import setup_logging
 
-
-def _install_crash_log() -> None:
-    """闪退时窗口会关掉。把未捕获异常写到 exe 旁的 agent.log。"""
-    log_path = ROOT / "agent.log"
-    file_handler = logging.FileHandler(log_path, encoding="utf-8")
-    file_handler.setFormatter(
-        logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    setup_logging(
+        ROOT / "logs",
+        "agent",
+        stream=stream_log_enabled(),
+        on_open=_enable_fault_log,
     )
-    logging.getLogger().addHandler(file_handler)
-    crash_file = open(log_path, "a", encoding="utf-8")  # noqa: SIM115
-    faulthandler.enable(crash_file, all_threads=True)
 
-    def _excepthook(exc_type, exc, tb) -> None:
-        logging.getLogger("vm_agent").critical(
-            "未捕获异常，进程退出", exc_info=(exc_type, exc, tb)
-        )
-        sys.__excepthook__(exc_type, exc, tb)
 
-    sys.excepthook = _excepthook
+def _enable_fault_log(path: Path) -> None:
+    """原生闪退写进当前这份日志。换文件时改指新文件，避免仍写着已经轮转走的那份。"""
+    global _fault_file
+    try:
+        opened = path.open("a", encoding="utf-8")
+    except OSError:
+        return
+    try:
+        faulthandler.enable(opened, all_threads=True)
+    except (OSError, ValueError, RuntimeError):
+        opened.close()
+        return
+    previous = _fault_file
+    _fault_file = opened
+    if previous is not None:
+        try:
+            previous.close()
+        except OSError:
+            pass
 
 
 def main() -> int:
