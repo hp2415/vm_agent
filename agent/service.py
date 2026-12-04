@@ -24,7 +24,10 @@ from agent.protocol import (
     encode_remote_frame,
     make_frame,
     new_id,
+    stable_msg_id,
+    utc_now_iso,
 )
+from agent.relay_control import RelayController
 from remote.input_lease import others_hold_input, release_modifiers, try_input_owner
 
 logger = logging.getLogger(__name__)
@@ -105,6 +108,7 @@ class AgentService:
         self._load_enabled = config.get("load") is True
         self._load: GuestLoad | None = None
         self._sampler = ResourceSampler()
+        self._relay = RelayController(config)
         log_dir = health_dir or Path.cwd()
         self._health_log = HealthLog(log_dir / "agent-health.log")
         atexit.register(self._note_exit)
@@ -389,7 +393,14 @@ class AgentService:
         if self.enable_wechat:
             caps.extend(["msg.inbound", "cmd.send_text", "session.list"])
         if self.enable_remote:
-            caps.extend(["remote.view", "remote.input", "remote.audio=loopback"])
+            caps.extend(
+                [
+                    "remote.view",
+                    "remote.input",
+                    "remote.audio=loopback",
+                    "relay.control",
+                ]
+            )
             # 口令在宿主机库存里。这里只声明「这台机器的画面走 VNC，不要再要 JPEG」。
             if str(self.config.get("remote_view") or "jpeg") == "vnc":
                 caps.append("remote.view=vnc")
@@ -426,6 +437,7 @@ class AgentService:
             if self.enable_wechat and self._wechat_running != previous:
                 state = "在跑" if self._wechat_running else "未开"
                 self._health_log.line(f"vm={self.vm_id} 微信{state}")
+            relay_running = await asyncio.to_thread(self._relay.is_running)
             frame = make_frame(
                 "event.heartbeat",
                 vm_id=self.vm_id,
@@ -436,6 +448,7 @@ class AgentService:
                     "agent_busy": self._agent_busy,
                     "pending_send": self._pending_send,
                     "unread_hint": self._unread_hint,
+                    "relay_running": relay_running,
                 },
             )
             await self._send_json(frame)
@@ -575,6 +588,26 @@ class AgentService:
                     payload={"ok": True},
                 )
             )
+        elif type_ in (
+            "cmd.start_relay",
+            "cmd.pause_relay",
+            "cmd.restart_relay",
+            "cmd.recheck_relay_account",
+        ):
+            asyncio.create_task(self._handle_relay_command(cmd_id, type_))
+
+    async def _handle_relay_command(self, cmd_id: str | None, cmd_type: str) -> None:
+        """异步执行监听控制，避免阻塞 WebSocket 心跳与画面收包循环。"""
+        result = await self._relay.handle_command(cmd_type)
+        result["command"] = cmd_type
+        await self._send_json(
+            make_frame(
+                "event.cmd_result",
+                id_=cmd_id,
+                vm_id=self.vm_id,
+                payload=result,
+            )
+        )
 
     async def _sync_sessions(self, mode: str) -> None:
         sessions: list[Any] = []
@@ -685,7 +718,7 @@ class AgentService:
             receiver_used = getattr(result, "receiver_used", None)
             receiver_source = getattr(result, "receiver_source", None)
             if ok:
-                # 回显 outbound
+                # 回显 outbound。会话编号用控制台传来的 title: 会话，不要把备注哈希当成客户微信号。
                 title = ""
                 if candidates:
                     title = str(candidates[0].get("keyword") or "")
@@ -697,7 +730,35 @@ class AgentService:
                     is_self = True
                     is_group = False
 
-                await self._send_json(wx_message_to_event(self.vm_id, _Msg()))
+                frame = wx_message_to_event(self.vm_id, _Msg())
+                echoed = frame.get("payload")
+                if isinstance(echoed, dict):
+                    session_id = str(chat_id or "").strip()
+                    if session_id.startswith("title:"):
+                        echoed["chat_id"] = session_id
+                    echoed["sender_id"] = ""
+                    if title:
+                        echoed["chat_title"] = title
+                    sales = str(payload.get("sales_wechat_id") or "").strip()
+                    raw_id = str(payload.get("raw_customer_id") or "").strip()
+                    if sales:
+                        echoed["sales_wechat_id"] = sales
+                    if raw_id:
+                        echoed["raw_customer_id"] = raw_id
+                    sent = utc_now_iso()
+                    echoed["send_at"] = sent
+                    echoed["sent_at"] = sent
+                    msg_id = stable_msg_id(
+                        self.vm_id,
+                        str(echoed.get("chat_id") or ""),
+                        "text",
+                        text,
+                        is_self=True,
+                        bucket_sec=int(time.time()),
+                    )
+                    echoed["msg_id"] = msg_id
+                    frame["id"] = f"evt_{msg_id}"
+                await self._send_json(frame)
         except Exception as exc:  # noqa: BLE001
             ok = False
             error = str(exc)

@@ -33,3 +33,16 @@ ws_ping_timeout_sec: 120
 # 默认已经不监听微信。要连微信时再写成 ["--wechat"]，改完需重新 --autostart install。
 autostart:
   extra_args: []
+
+# 监听程序（ocrswc Core）托管配置：由米宝经远控座席发送启停/暂停/重启/核验指令。
+relay:
+  # 启动命令（按本机实际安装路径填写；支持列表或字符串）
+  start_cmd: []
+  workdir: ""
+  # 用于判断监听进程是否存活的进程名或命令行关键字
+  process_names: ["ocrswc.exe", "ocrswc-core.exe"]
+  cmd_line_keywords: []
+  # ocrswc 本机控制中心地址与本机口令（不跨 NAT）
+  control_url: "http://127.0.0.1:8765"
+  control_token: ""
+  stop_timeout_sec: 30
