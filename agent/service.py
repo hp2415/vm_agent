@@ -591,6 +591,7 @@ class AgentService:
         elif type_ in (
             "cmd.start_relay",
             "cmd.pause_relay",
+            "cmd.stop_relay",
             "cmd.restart_relay",
             "cmd.recheck_relay_account",
         ):

@@ -34,9 +34,10 @@ ws_ping_timeout_sec: 120
 autostart:
   extra_args: []
 
-# 监听程序（ocrswc Core）托管配置：由米宝经远控座席发送启停/暂停/重启/核验指令。
+# 监听程序（ocrswc Core）托管配置：由米宝经远控座席发送启动/暂停/恢复/停止/核验指令。
 relay:
-  # 启动命令（按本机实际安装路径填写；支持列表或字符串）
+  # 启动命令只负责拉起控制中心。进程起来后 vm_agent 会再调
+  # POST /api/agent/relay/start，执行监听程序内部的「开始监听」。
   start_cmd: []
   workdir: ""
   # 用于判断监听进程是否存活的进程名或命令行关键字

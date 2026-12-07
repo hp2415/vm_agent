@@ -20,11 +20,18 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_ENDPOINTS = {
     "status": ("GET", "/api/agent/relay/status"),
+    "start": ("POST", "/api/agent/relay/start"),
     "pause": ("POST", "/api/agent/relay/pause"),
     "resume": ("POST", "/api/agent/relay/resume"),
     "stop": ("POST", "/api/agent/relay/stop"),
     "recheck": ("POST", "/api/agent/relay/recheck"),
 }
+
+# 控制中心进程已在，但还没点「开始监听」。
+_IDLE_STATES = {"", "idle", "stopped", "not_started"}
+# 这些状态再等一会儿，不要误调开始监听。
+_WAIT_STATES = {"starting", "rechecking", "stopping"}
+_RETRY_START_CODES = {"not_ready", "control_timeout"}
 
 
 class RelayController:
@@ -70,46 +77,103 @@ class RelayController:
                 return await self._start_or_resume()
             if cmd_type == "cmd.pause_relay":
                 return await self._pause()
-            if cmd_type == "cmd.restart_relay":
-                return await self._restart()
+            if cmd_type in ("cmd.stop_relay", "cmd.restart_relay"):
+                # restart 是旧指令：只做优雅退出，不再拉起。
+                return await self._stop()
             if cmd_type == "cmd.recheck_relay_account":
                 return await self._recheck()
             return _err("unsupported_command", f"未知监听指令 {cmd_type}")
 
     async def _start_or_resume(self) -> dict[str, Any]:
+        """拉起控制中心后，再调监听程序内部的「开始监听」。"""
         pids = await asyncio.to_thread(self._find_pids)
         if not pids:
-            return await asyncio.to_thread(self._launch_process)
+            launched = await asyncio.to_thread(self._launch_process)
+            if not launched.get("ok"):
+                return launched
+        return await self._begin_listening()
 
-        ok, status_code, data = await asyncio.to_thread(self._call_control, "status", 4.0)
-        if ok:
-            state = str(data.get("relay_state") or "running").strip().lower()
-            if state == "paused":
-                res_ok, res_code, res_data = await asyncio.to_thread(self._call_control, "resume", 10.0)
-                if not res_ok:
+    async def _begin_listening(self) -> dict[str, Any]:
+        """进程在不代表已在采集。按本机状态恢复、幂等或调用开始监听。"""
+        deadline = time.monotonic() + self._stop_timeout
+        last_message = "监听程序已拉起，但本机控制接口未就绪"
+        last_state = ""
+        while time.monotonic() < deadline:
+            ok, http, data = await asyncio.to_thread(self._call_control, "status", 4.0)
+            if not ok:
+                if http == 404:
                     return _err(
-                        str(res_data.get("code") or "control_error"),
-                        str(res_data.get("message") or f"恢复监听失败（HTTP {res_code}）"),
+                        "start_api_missing",
+                        "监听程序未提供开始监听接口 /api/agent/relay/start",
                     )
+                last_message = str(data.get("message") or last_message)
+                await asyncio.sleep(0.5)
+                continue
+            state = str(data.get("relay_state") or "").strip().lower()
+            last_state = state
+            if state == "running":
                 return {
                     "ok": True,
-                    "code": "resumed",
-                    "message": str(res_data.get("message") or "已恢复监听采集与发送"),
-                    "relay_state": str(res_data.get("relay_state") or "running"),
+                    "code": "already_running",
+                    "message": "监听程序已在运行中",
+                    "relay_state": "running",
                 }
-            return {
-                "ok": True,
-                "code": "already_running",
-                "message": "监听程序已在运行中",
-                "relay_state": state,
-            }
+            if state == "paused":
+                return await self._resume_listening()
+            if state in _WAIT_STATES:
+                await asyncio.sleep(0.5)
+                continue
+            if state not in _IDLE_STATES:
+                return _err("unexpected_state", f"监听程序状态为 {state}，未执行开始监听")
+            started = await self._request_start()
+            if started.get("ok") or started.get("code") not in _RETRY_START_CODES:
+                return started
+            last_message = str(started.get("message") or last_message)
+            await asyncio.sleep(0.5)
+        if last_state == "starting":
+            return _err("not_ready", "监听程序已打开，但一直停留在启动中，未确认开始监听")
+        return _err("control_unreachable", last_message)
 
-        # 进程存在但本机控制接口暂未就绪
+    async def _request_start(self) -> dict[str, Any]:
+        """调用监听程序内部的开始监听（等价于控制中心「启动中转」）。"""
+        ok, http, data = await asyncio.to_thread(self._call_control, "start", 20.0)
+        if not ok:
+            if http == 404:
+                return _err(
+                    "start_api_missing",
+                    "监听程序未提供开始监听接口 /api/agent/relay/start",
+                )
+            return _err(
+                str(data.get("code") or "control_error"),
+                str(data.get("message") or f"开始监听失败（HTTP {http}）"),
+            )
+        if data.get("ok", True) is False:
+            return _err(
+                str(data.get("code") or "start_failed"),
+                str(data.get("message") or "开始监听失败"),
+            )
+        state = str(data.get("relay_state") or "starting").strip().lower() or "starting"
+        code = str(data.get("code") or ("already_running" if state == "running" else "started"))
+        logger.info("已请求开始监听 code=%s state=%s", code, state)
         return {
             "ok": True,
-            "code": "starting",
-            "message": "监听程序进程已在运行，等待连接网关",
-            "relay_state": "starting",
+            "code": code,
+            "message": str(data.get("message") or "已开始监听"),
+            "relay_state": state,
+        }
+
+    async def _resume_listening(self) -> dict[str, Any]:
+        res_ok, res_code, res_data = await asyncio.to_thread(self._call_control, "resume", 10.0)
+        if not res_ok or res_data.get("ok", True) is False:
+            return _err(
+                str(res_data.get("code") or "control_error"),
+                str(res_data.get("message") or f"恢复监听失败（HTTP {res_code}）"),
+            )
+        return {
+            "ok": True,
+            "code": "resumed",
+            "message": str(res_data.get("message") or "已恢复监听采集与发送"),
+            "relay_state": str(res_data.get("relay_state") or "running"),
         }
 
     async def _pause(self) -> dict[str, Any]:
@@ -129,30 +193,23 @@ class RelayController:
             "relay_state": str(data.get("relay_state") or "paused"),
         }
 
-    async def _restart(self) -> dict[str, Any]:
+    async def _stop(self) -> dict[str, Any]:
+        """通知监听程序优雅退出。不结束控制中心，也不再拉起。"""
         pids = await asyncio.to_thread(self._find_pids)
         if not pids:
-            return await asyncio.to_thread(self._launch_process)
-
-        ok, code, data = await asyncio.to_thread(self._call_control, "stop", 15.0)
-        if not ok:
+            return _err("relay_not_running", "监听程序未运行，无法停止")
+        ok, code, data = await asyncio.to_thread(self._call_control, "stop", 20.0)
+        if not ok or data.get("ok", True) is False:
             return _err(
                 str(data.get("code") or "stop_failed"),
-                str(data.get("message") or f"通知旧监听程序退出失败（HTTP {code}）"),
+                str(data.get("message") or f"停止监听失败（HTTP {code}）"),
             )
-
-        exited = await self._wait_exit(pids, self._stop_timeout)
-        if not exited:
-            return _err(
-                "stop_timeout",
-                "等待旧监听程序退出超时（可能仍在执行微信操作），未强制结束进程，请接管桌面查看",
-            )
-
-        launched = await asyncio.to_thread(self._launch_process)
-        if launched.get("ok"):
-            launched["code"] = "restarting"
-            launched["message"] = "旧监听程序已退出，正在启动新实例"
-        return launched
+        return {
+            "ok": True,
+            "code": str(data.get("code") or "stopping"),
+            "message": str(data.get("message") or "正在安全退出监听程序"),
+            "relay_state": str(data.get("relay_state") or "stopping"),
+        }
 
     async def _recheck(self) -> dict[str, Any]:
         pids = await asyncio.to_thread(self._find_pids)
@@ -216,16 +273,6 @@ class RelayController:
             "relay_state": "starting",
             "pid": proc.pid,
         }
-
-    async def _wait_exit(self, pids: list[int], timeout_sec: float) -> bool:
-        deadline = time.monotonic() + timeout_sec
-        watched = set(pids)
-        while time.monotonic() < deadline:
-            alive = await asyncio.to_thread(self._alive_from_set, watched)
-            if not alive:
-                return True
-            await asyncio.sleep(0.5)
-        return False
 
     @staticmethod
     def _alive_from_set(pids: set[int]) -> list[int]:
