@@ -594,6 +594,7 @@ class AgentService:
             "cmd.stop_relay",
             "cmd.restart_relay",
             "cmd.recheck_relay_account",
+            "cmd.switch_relay_account",
         ):
             asyncio.create_task(self._handle_relay_command(cmd_id, type_))
 

@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,12 @@ _DEFAULT_ENDPOINTS = {
     "resume": ("POST", "/api/agent/relay/resume"),
     "stop": ("POST", "/api/agent/relay/stop"),
     "recheck": ("POST", "/api/agent/relay/recheck"),
+    "switch_account": ("POST", "/api/agent/relay/switch-account"),
 }
+
+# 任务还在监听程序里执行，不能当成最终结果。
+_PENDING_JOB = {"QUEUED", "RUNNING", "PENDING"}
+_FAILED_JOB = {"FAILED", "CANCELLED", "CANCELED", "ERROR"}
 
 # 控制中心进程已在，但还没点「开始监听」。
 _IDLE_STATES = {"", "idle", "stopped", "not_started"}
@@ -82,6 +88,8 @@ class RelayController:
                 return await self._stop()
             if cmd_type == "cmd.recheck_relay_account":
                 return await self._recheck()
+            if cmd_type == "cmd.switch_relay_account":
+                return await self._switch_account()
             return _err("unsupported_command", f"未知监听指令 {cmd_type}")
 
     async def _start_or_resume(self) -> dict[str, Any]:
@@ -215,20 +223,69 @@ class RelayController:
         pids = await asyncio.to_thread(self._find_pids)
         if not pids:
             return _err("relay_not_running", "监听程序未运行，无法核验账号")
-        ok, code, data = await asyncio.to_thread(self._call_control, "recheck", 60.0)
-        if not ok:
+        ok, code, data = await asyncio.to_thread(self._call_control, "recheck", 15.0)
+        if not ok or (data.get("ok", True) is False and not _is_pending_job(data)):
             return _err(
                 str(data.get("code") or "recheck_failed"),
                 str(data.get("message") or f"重新核验账号失败（HTTP {code}）"),
             )
-        result_ok = bool(data.get("ok", True))
-        return {
-            "ok": result_ok,
-            "code": str(data.get("code") or ("matched" if result_ok else "recheck_failed")),
-            "message": str(data.get("message") or ("账号核验一致" if result_ok else "账号核验未通过")),
-            "relay_state": str(data.get("relay_state") or data.get("restored_state") or ""),
-            "wechat_key": str(data.get("wechat_key") or ""),
-        }
+        if _is_pending_job(data):
+            return await self._wait_job(_job_id(data), "重新核验账号")
+        return _account_result(data, success_message="账号核验一致", failure_message="账号核验未通过")
+
+    async def _switch_account(self) -> dict[str, Any]:
+        """不提交目标微信号。省略请求体，由监听程序读取当前登录号。"""
+        pids = await asyncio.to_thread(self._find_pids)
+        if not pids:
+            return _err("relay_not_running", "监听程序未运行，无法读取登录微信号")
+        ok, code, data = await asyncio.to_thread(
+            self._call_control,
+            "switch_account",
+            15.0,
+            include_body=False,
+        )
+        if not ok or (data.get("ok", True) is False and not _is_pending_job(data)):
+            return _err(
+                str(data.get("code") or "switch_failed"),
+                str(data.get("message") or f"更换监控账号失败（HTTP {code}）"),
+            )
+        if _is_pending_job(data):
+            result = await self._wait_job(_job_id(data), "更换监控账号")
+        else:
+            result = _account_result(data, success_message="更换监控账号成功", failure_message="更换监控账号未通过")
+        if result.get("ok") and not str(result.get("relay_state") or "").strip():
+            result["relay_state"] = "stopped"
+        return result
+
+    async def _wait_job(self, job_id: str, action_name: str) -> dict[str, Any]:
+        """QUEUED / RUNNING 只表示还在处理。job_status 为 COMPLETED 才交回控制台。"""
+        if not job_id:
+            return _err("job_id_missing", f"{action_name}已受理，但没有返回任务编号")
+        path = "/api/agent/relay/jobs/" + urllib.parse.quote(job_id, safe="")
+        deadline = time.monotonic() + max(self._stop_timeout, 60.0)
+        last_message = f"{action_name}尚未完成"
+        while time.monotonic() < deadline:
+            ok, http, data = await asyncio.to_thread(self._call_control, "job", 8.0, path=path)
+            if not ok:
+                if http == 404:
+                    return _err("job_not_found", f"找不到{action_name}任务")
+                last_message = str(data.get("message") or last_message)
+                await asyncio.sleep(1.0)
+                continue
+            if _is_pending_job(data):
+                await asyncio.sleep(1.0)
+                continue
+            result = _account_result(
+                data,
+                success_message=f"{action_name}已完成",
+                failure_message=f"{action_name}未通过",
+            )
+            if _job_status(data) in _FAILED_JOB:
+                result["ok"] = False
+                if not result.get("code"):
+                    result["code"] = _job_status(data).lower()
+            return result
+        return _err("job_timeout", last_message)
 
     def _launch_process(self) -> dict[str, Any]:
         if not self._start_cmd:
@@ -316,16 +373,29 @@ class RelayController:
                 continue
         return found
 
-    def _call_control(self, action: str, timeout: float) -> tuple[bool, int, dict[str, Any]]:
-        method, path = self._endpoints[action]
-        url = f"{self._control_url}{path}"
+    def _call_control(
+        self,
+        action: str,
+        timeout: float,
+        *,
+        body: dict[str, Any] | None = None,
+        path: str = "",
+        include_body: bool = True,
+    ) -> tuple[bool, int, dict[str, Any]]:
+        if path:
+            method = "GET"
+            url_path = path if path.startswith("/") else f"/{path}"
+        else:
+            method, url_path = self._endpoints[action]
+        url = f"{self._control_url}{url_path}"
         headers = {"Accept": "application/json"}
         if self._control_token:
             headers["Authorization"] = f"Bearer {self._control_token}"
-        body = b"{}" if method == "POST" else None
-        if body is not None:
+        raw_body = None
+        if method == "POST" and include_body:
+            raw_body = json.dumps(body if body is not None else {}, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
-        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        req = urllib.request.Request(url, data=raw_body, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
@@ -356,3 +426,95 @@ def _parse_cmd(raw: Any) -> list[str]:
 
 def _err(code: str, message: str) -> dict[str, Any]:
     return {"ok": False, "code": code, "message": message}
+
+
+def _job_view(data: dict[str, Any]) -> dict[str, Any]:
+    """任务字段可能在顶层，也可能包在 job / result 里。"""
+    merged = dict(data)
+    for key in ("job", "result"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            merged.update(nested)
+    return merged
+
+
+def _job_id(data: dict[str, Any]) -> str:
+    view = _job_view(data)
+    return str(view.get("job_id") or "").strip()
+
+
+def _job_status(data: dict[str, Any]) -> str:
+    """以回执顶层的 job_status 为准。旧回执可能写在 status。"""
+    view = _job_view(data)
+    return str(view.get("job_status") or view.get("status") or view.get("state") or "").strip().upper()
+
+
+_TERMINAL_CODES = {
+    "matched",
+    "account_switched",
+    "account_mismatch",
+    "target_wechat_mismatch",
+    "first_bind_required",
+    "desktop_locked",
+    "account_page_unreadable",
+}
+
+
+def _is_pending_job(data: dict[str, Any]) -> bool:
+    """QUEUED / RUNNING 以及「已受理」都还不是最终结果。"""
+    if not _job_id(data):
+        return False
+    status = _job_status(data)
+    if status in _PENDING_JOB:
+        return True
+    if status in _FAILED_JOB or status == "COMPLETED":
+        return False
+    code = str(_job_view(data).get("code") or "").strip()
+    if code == "account_operation_accepted":
+        return True
+    if code in _TERMINAL_CODES or _wechat_of(data):
+        return False
+    return True
+
+
+def _wechat_of(data: dict[str, Any]) -> str:
+    view = _job_view(data)
+    for key in ("wechat_id", "wechat_key", "wxid"):
+        value = str(view.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def _account_result(
+    data: dict[str, Any],
+    *,
+    success_message: str,
+    failure_message: str,
+) -> dict[str, Any]:
+    view = _job_view(data)
+    status = _job_status(data)
+    code = str(view.get("code") or "").strip()
+    if status == "COMPLETED":
+        result_ok = bool(view.get("ok", True))
+    elif status in _FAILED_JOB or status in _PENDING_JOB or code == "account_operation_accepted":
+        result_ok = False
+    else:
+        result_ok = bool(view.get("ok", True))
+    wechat_id = _wechat_of(data)
+    if not code:
+        code = "matched" if result_ok else "recheck_failed"
+    message = str(view.get("message") or "").strip()
+    if not message or code == "account_operation_accepted":
+        message = success_message if result_ok else failure_message
+    return {
+        "ok": result_ok,
+        "code": code,
+        "message": message,
+        "relay_state": str(view.get("relay_state") or view.get("restored_state") or ""),
+        "wechat_key": str(view.get("wechat_key") or wechat_id),
+        "wechat_id": wechat_id,
+        "nickname": str(view.get("nickname") or "").strip(),
+        "account_id": str(view.get("account_id") or "").strip(),
+        "job_status": status,
+    }
