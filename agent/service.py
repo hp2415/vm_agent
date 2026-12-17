@@ -7,14 +7,17 @@ import atexit
 import base64
 import json
 import logging
+import os
 import queue
 import socket
+import sys
 import threading
 import time
 from typing import Any
 
 from pathlib import Path
 
+from __version__ import __version__ as AGENT_VERSION
 from agent.load_sim import DEFAULT_CPU_PERCENT, DEFAULT_MEMORY_MB, GuestLoad
 from agent.mapper import sessions_to_snapshot, wx_message_to_event
 from agent.metrics import HealthLog, ResourceSampler, sample_line
@@ -28,6 +31,12 @@ from agent.protocol import (
     utc_now_iso,
 )
 from agent.relay_control import RelayController
+from agent.updater import (
+    download_and_stage_vm_agent,
+    launch_vm_detached_updater,
+    mark_upgrade_ok,
+    pop_rollback_record,
+)
 from remote.input_lease import others_hold_input, release_modifiers, try_input_owner
 
 logger = logging.getLogger(__name__)
@@ -78,6 +87,7 @@ class AgentService:
         self._listener = None
         self._controller = None
         self._rpa_lock = None
+        self._upgrading = False
 
         # remote streaming
         self._remote_active = False
@@ -360,7 +370,8 @@ class AgentService:
             "agent": {
                 "vm_id": self.vm_id,
                 "vm_name": str(self.config.get("vm_name") or self.vm_id),
-                "desktop_version": "vm_agent/0.1.0",
+                "desktop_version": f"vm_agent/{AGENT_VERSION}",
+                "agent_version": AGENT_VERSION,
                 "wechat_account_label": str(
                     self.config.get("wechat_account_label") or ""
                 ),
@@ -377,8 +388,25 @@ class AgentService:
         if resp.get("type") != "hello_ok":
             raise RuntimeError(f"handshake failed: {resp}")
         self._heartbeat_interval = int(resp.get("heartbeat_interval_sec") or 15)
-        logger.info("handshake ok session=%s", resp.get("session_id"))
-        self._health_log.line(f"vm={self.vm_id} 已连上控制台")
+        logger.info("handshake ok session=%s version=%s", resp.get("session_id"), AGENT_VERSION)
+        self._health_log.line(f"vm={self.vm_id} 已连上控制台 v{AGENT_VERSION}")
+        mark_upgrade_ok(AGENT_VERSION)
+        rb = pop_rollback_record()
+        if rb is not None:
+            await self._send_json(
+                make_frame(
+                    "event.upgrade_status",
+                    id_=str(rb.get("cmd_id") or "") or None,
+                    vm_id=self.vm_id,
+                    payload={
+                        "target_version": str(rb.get("target_version") or ""),
+                        "current_version": AGENT_VERSION,
+                        "stage": "rolled_back",
+                        "progress": 0,
+                        "error": str(rb.get("error") or "新版健康检查失败，已自动回滚"),
+                    },
+                )
+            )
 
     def _seat_role(self) -> str:
         """没开微信时只占远控座席，避免和 ocrswc 抢同一条连接。"""
@@ -389,7 +417,7 @@ class AgentService:
         return "wechat"
 
     def _capabilities(self) -> list[str]:
-        caps: list[str] = []
+        caps: list[str] = ["cmd.agent_upgrade"]
         if self.enable_wechat:
             caps.extend(["msg.inbound", "cmd.send_text", "session.list"])
         if self.enable_remote:
@@ -597,6 +625,122 @@ class AgentService:
             "cmd.switch_relay_account",
         ):
             asyncio.create_task(self._handle_relay_command(cmd_id, type_))
+        elif type_ == "cmd.agent_upgrade":
+            asyncio.create_task(self._handle_agent_upgrade(cmd_id, payload))
+
+    async def _emit_upgrade_status(
+        self,
+        cmd_id: str | None,
+        *,
+        target_version: str,
+        stage: str,
+        progress: int = 0,
+        error: str = "",
+    ) -> None:
+        await self._send_json(
+            make_frame(
+                "event.upgrade_status",
+                id_=cmd_id,
+                vm_id=self.vm_id,
+                payload={
+                    "target_version": target_version,
+                    "current_version": AGENT_VERSION,
+                    "stage": stage,
+                    "progress": int(progress),
+                    "error": error,
+                },
+            )
+        )
+
+    async def _handle_agent_upgrade(self, cmd_id: str | None, payload: dict) -> None:
+        """执行远程升级：下载校验 → 等外发锁空闲 → 拉起独立更新器 → 优雅退出。"""
+        target_ver = str(payload.get("version") or "").strip()
+        download_url = str(payload.get("download_url") or "").strip()
+        sha256 = str(payload.get("sha256") or "").strip().lower()
+        size_bytes = int(payload.get("size_bytes") or 0)
+        if self._upgrading:
+            await self._emit_upgrade_status(
+                cmd_id,
+                target_version=target_ver,
+                stage="failed",
+                error="当前已有升级任务正在执行",
+            )
+            return
+        self._upgrading = True
+        loop = asyncio.get_running_loop()
+        try:
+            await self._emit_upgrade_status(
+                cmd_id, target_version=target_ver, stage="downloading", progress=0
+            )
+
+            def _on_progress(pct: int) -> None:
+                asyncio.run_coroutine_threadsafe(
+                    self._emit_upgrade_status(
+                        cmd_id,
+                        target_version=target_ver,
+                        stage="downloading",
+                        progress=pct,
+                    ),
+                    loop,
+                )
+
+            staging_dir = await asyncio.to_thread(
+                download_and_stage_vm_agent,
+                version=target_ver,
+                download_url=download_url,
+                sha256=sha256,
+                size_bytes=size_bytes,
+                token=self.token,
+                on_progress=_on_progress,
+            )
+            await self._emit_upgrade_status(
+                cmd_id, target_version=target_ver, stage="verifying", progress=100
+            )
+
+            # 等待微信外发锁空闲，避免消息发到一半强杀进程
+            if self._rpa_lock is not None:
+                def _wait_lock() -> None:
+                    with self._rpa_lock:
+                        return
+
+                await asyncio.to_thread(_wait_lock)
+
+            if not getattr(sys, "frozen", False):
+                logger.info("源码调试模式已完成 vm_agent 升级预检: %s", staging_dir)
+                await self._emit_upgrade_status(
+                    cmd_id,
+                    target_version=target_ver,
+                    stage="succeeded",
+                    progress=100,
+                    error="源码模式仅预检不覆盖",
+                )
+                self._upgrading = False
+                return
+
+            await self._emit_upgrade_status(
+                cmd_id, target_version=target_ver, stage="restarting", progress=100
+            )
+            await asyncio.sleep(0.3)
+
+            launch_vm_detached_updater(
+                staging_dir=staging_dir,
+                target_version=target_ver,
+                cmd_id=str(cmd_id or ""),
+                launch_args=list(sys.argv[1:]),
+                guard_timeout_sec=60,
+            )
+            self.stop()
+            # 托盘线程可能阻塞主线程退出，延迟 0.8s 兜底结束旧进程以便更新器立刻替换文件
+            threading.Timer(0.8, lambda: os._exit(0)).start()
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("vm_agent 远程升级失败")
+            self._upgrading = False
+            await self._emit_upgrade_status(
+                cmd_id,
+                target_version=target_ver,
+                stage="failed",
+                error=str(exc),
+            )
 
     async def _handle_relay_command(self, cmd_id: str | None, cmd_type: str) -> None:
         """异步执行监听控制，避免阻塞 WebSocket 心跳与画面收包循环。"""
