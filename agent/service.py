@@ -399,6 +399,7 @@ class AgentService:
                     id_=str(rb.get("cmd_id") or "") or None,
                     vm_id=self.vm_id,
                     payload={
+                        "component": "vm_agent",
                         "target_version": str(rb.get("target_version") or ""),
                         "current_version": AGENT_VERSION,
                         "stage": "rolled_back",
@@ -417,7 +418,7 @@ class AgentService:
         return "wechat"
 
     def _capabilities(self) -> list[str]:
-        caps: list[str] = ["cmd.agent_upgrade"]
+        caps: list[str] = ["cmd.agent_upgrade", "cmd.relay_upgrade"]
         if self.enable_wechat:
             caps.extend(["msg.inbound", "cmd.send_text", "session.list"])
         if self.enable_remote:
@@ -627,6 +628,8 @@ class AgentService:
             asyncio.create_task(self._handle_relay_command(cmd_id, type_))
         elif type_ == "cmd.agent_upgrade":
             asyncio.create_task(self._handle_agent_upgrade(cmd_id, payload))
+        elif type_ == "cmd.relay_upgrade":
+            asyncio.create_task(self._handle_relay_upgrade(cmd_id, payload))
 
     async def _emit_upgrade_status(
         self,
@@ -643,6 +646,7 @@ class AgentService:
                 id_=cmd_id,
                 vm_id=self.vm_id,
                 payload={
+                    "component": "vm_agent",
                     "target_version": target_version,
                     "current_version": AGENT_VERSION,
                     "stage": stage,
@@ -651,6 +655,71 @@ class AgentService:
                 },
             )
         )
+
+    async def _emit_relay_upgrade_status(
+        self,
+        cmd_id: str | None,
+        *,
+        target_version: str,
+        current_version: str = "",
+        stage: str,
+        progress: int = 0,
+        error: str = "",
+    ) -> None:
+        await self._send_json(
+            make_frame(
+                "event.upgrade_status",
+                id_=cmd_id,
+                vm_id=self.vm_id,
+                payload={
+                    "component": "ocrswc",
+                    "target_version": target_version,
+                    "current_version": current_version,
+                    "stage": stage,
+                    "progress": int(progress),
+                    "error": error,
+                },
+            )
+        )
+
+    async def _handle_relay_upgrade(self, cmd_id: str | None, payload: dict) -> None:
+        """由常驻 vm_agent 代理执行监听程序升级，不退出自身进程。"""
+        target_ver = str(payload.get("version") or "").strip()
+        logger.info(
+            "收到监听程序升级指令 cmd_id=%s target=%s url=%s",
+            cmd_id,
+            target_ver,
+            payload.get("download_url") or "",
+        )
+
+        async def _on_status(**kwargs: Any) -> None:
+            await self._emit_relay_upgrade_status(
+                cmd_id,
+                target_version=str(kwargs.get("target_version") or target_ver),
+                current_version=str(kwargs.get("current_version") or ""),
+                stage=str(kwargs.get("stage") or ""),
+                progress=int(kwargs.get("progress") or 0),
+                error=str(kwargs.get("error") or ""),
+            )
+
+        result = await self._relay.upgrade_ocrswc(
+            payload,
+            token=self.token,
+            on_status=_on_status,
+        )
+        if result.get("ok"):
+            return
+        code = str(result.get("code") or "")
+        if code == "rolled_back":
+            return
+        # upgrade_ocrswc 内部已上报 failed / rolled_back；busy 等未进入流程的错误在这里补发。
+        if code in ("busy",):
+            await self._emit_relay_upgrade_status(
+                cmd_id,
+                target_version=target_ver,
+                stage="failed",
+                error=str(result.get("message") or "监听升级忙碌"),
+            )
 
     async def _handle_agent_upgrade(self, cmd_id: str | None, payload: dict) -> None:
         """执行远程升级：下载校验 → 等外发锁空闲 → 拉起独立更新器 → 优雅退出。"""

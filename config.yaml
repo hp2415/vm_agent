@@ -47,3 +47,5 @@ relay:
   control_url: "http://127.0.0.1:8765"
   control_token: ""
   stop_timeout_sec: 30
+  # 升级时额外保留的工作目录顶层名称或通配符；默认已保留配置、数据库、data、logs。
+  upgrade_preserve: []

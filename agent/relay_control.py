@@ -67,6 +67,12 @@ class RelayController:
             val = str(custom_ep.get(key) or "").strip()
             if val:
                 self._endpoints[key] = (default_method, val if val.startswith("/") else f"/{val}")
+        extra_preserve = cfg.get("upgrade_preserve")
+        self._upgrade_preserve = [
+            str(item).strip()
+            for item in (extra_preserve or [])
+            if str(item).strip()
+        ]
         self._op_lock = asyncio.Lock()
         self._launched_pid: int | None = None
 
@@ -91,6 +97,314 @@ class RelayController:
             if cmd_type == "cmd.switch_relay_account":
                 return await self._switch_account()
             return _err("unsupported_command", f"未知监听指令 {cmd_type}")
+
+    async def upgrade_ocrswc(
+        self,
+        payload: dict[str, Any],
+        *,
+        token: str = "",
+        on_status: Any = None,
+    ) -> dict[str, Any]:
+        """下载校验后替换监听程序；失败则还原 backup_prev 并回滚。"""
+        if self._op_lock.locked():
+            return _err("busy", "上一条监听控制指令正在执行，请稍后再试")
+        async with self._op_lock:
+            return await self._upgrade_ocrswc_locked(payload, token=token, on_status=on_status)
+
+    async def _upgrade_ocrswc_locked(
+        self,
+        payload: dict[str, Any],
+        *,
+        token: str,
+        on_status: Any,
+    ) -> dict[str, Any]:
+        from agent.relay_upgrade import (
+            apply_staging,
+            backup_workdir,
+            cleanup_backup,
+            download_and_stage_ocrswc,
+            restore_backup,
+        )
+
+        version = str(payload.get("version") or "").strip()
+        download_url = str(payload.get("download_url") or "").strip()
+        sha256 = str(payload.get("sha256") or "").strip().lower()
+        size_bytes = int(payload.get("size_bytes") or 0)
+        workdir = Path(self._workdir) if self._workdir else None
+        current_version = await self._current_relay_version()
+
+        async def _emit(stage: str, progress: int = 0, error: str = "") -> None:
+            if on_status is None:
+                return
+            result = on_status(
+                stage=stage,
+                progress=progress,
+                error=error,
+                current_version=current_version,
+                target_version=version,
+            )
+            if asyncio.iscoroutine(result):
+                await result
+
+        if workdir is None or not workdir.is_dir():
+            msg = "vm_agent 未配置有效的 relay.workdir，无法升级监听程序"
+            await _emit("failed", error=msg)
+            return _err("workdir_missing", msg)
+
+        try:
+            await _emit("downloading", 0)
+            loop = asyncio.get_running_loop()
+
+            def _progress(pct: int) -> None:
+                if on_status is None:
+                    return
+                asyncio.run_coroutine_threadsafe(
+                    _emit("downloading", pct),
+                    loop,
+                )
+
+            staging_dir = await asyncio.to_thread(
+                download_and_stage_ocrswc,
+                version=version,
+                download_url=download_url,
+                sha256=sha256,
+                size_bytes=size_bytes,
+                token=token,
+                on_progress=_progress,
+            )
+            logger.info("监听升级包下载与 SHA256 校验通过: version=%s staging=%s", version, staging_dir)
+            await _emit("verifying", 100)
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc) or "下载或校验监听升级包失败"
+            logger.warning("监听升级包下载或校验失败: %s", msg)
+            await _emit("failed", error=msg)
+            return _err("download_failed", msg)
+
+        # 同时用进程扫描（含工作目录/子进程树）和本机控制接口双判定运行态，避免遗漏未登记的进程名
+        initial_pids = await asyncio.to_thread(self._find_upgrade_pids)
+        status_ok, _http, status_data = await asyncio.to_thread(self._call_control, "status", 3.0)
+        was_running = bool(initial_pids) or status_ok
+        was_listening = False
+        was_paused = False
+        logger.info(
+            "监听升级准备替换: workdir=%s was_running=%s pids=%s status_ok=%s",
+            workdir,
+            was_running,
+            initial_pids,
+            status_ok,
+        )
+        if was_running:
+            state = str((status_data or {}).get("relay_state") or "").strip().lower() if status_ok else ""
+            was_listening = state == "running"
+            was_paused = state == "paused"
+            logger.info("升级前监听状态: relay_state=%s，开始优雅停止", state or "unknown")
+            await _emit("restarting", 100)
+            stopped = await self._stop_for_upgrade()
+            if not stopped.get("ok"):
+                msg = str(stopped.get("message") or "停止监听程序失败")
+                logger.warning("升级前停止监听程序失败: %s", msg)
+                await _emit("failed", error=msg)
+                return stopped
+            logger.info("旧版监听程序已完全退出，开始备份与替换")
+
+        replaced = False
+        try:
+            await asyncio.to_thread(backup_workdir, workdir, self._upgrade_preserve)
+            await asyncio.to_thread(apply_staging, staging_dir, workdir, self._upgrade_preserve)
+            replaced = True
+        except Exception as exc:  # noqa: BLE001
+            msg = f"替换监听程序文件失败：{exc}"
+            logger.exception(msg)
+            if replaced or (workdir / "backup_prev").is_dir():
+                try:
+                    await asyncio.to_thread(restore_backup, workdir, self._upgrade_preserve)
+                except Exception:  # noqa: BLE001
+                    logger.exception("替换失败后回滚也失败")
+            if was_running:
+                await self._relaunch_after_upgrade(was_listening, was_paused)
+            await _emit("failed", error=msg)
+            return _err("replace_failed", msg)
+
+        if not was_running:
+            await asyncio.to_thread(cleanup_backup, workdir)
+            logger.info("监听程序升级完成（原为未运行状态，不自动拉起）: version=%s", version)
+            await _emit("succeeded", 100)
+            return {
+                "ok": True,
+                "code": "upgraded",
+                "message": f"监听程序已升级至 {version}",
+                "relay_state": "stopped",
+            }
+
+        logger.info("文件替换完成，正在拉起新版监听程序并探活…")
+        launched = await self._relaunch_after_upgrade(was_listening, was_paused)
+        if launched.get("ok"):
+            await asyncio.to_thread(cleanup_backup, workdir)
+            logger.info("监听程序升级并探活成功: version=%s state=%s", version, launched.get("relay_state"))
+            await _emit("succeeded", 100)
+            return {
+                "ok": True,
+                "code": "upgraded",
+                "message": str(launched.get("message") or f"监听程序已升级至 {version}"),
+                "relay_state": str(launched.get("relay_state") or ""),
+            }
+
+        fail_msg = str(launched.get("message") or "新版监听程序启动失败")
+        logger.warning("监听升级探活失败，开始回滚: %s", fail_msg)
+        await self._kill_relay_pids()
+        try:
+            await asyncio.to_thread(restore_backup, workdir, self._upgrade_preserve)
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{fail_msg}；回滚失败：{exc}"
+            await _emit("failed", error=msg)
+            return _err("rollback_failed", msg)
+        relaunched = await self._relaunch_after_upgrade(was_listening, was_paused)
+        if relaunched.get("ok"):
+            await _emit("rolled_back", 0, fail_msg)
+            return _err("rolled_back", fail_msg)
+        msg = f"{fail_msg}；旧版重新拉起也失败：{relaunched.get('message') or ''}"
+        await _emit("failed", error=msg)
+        return _err("rollback_relaunch_failed", msg)
+
+    async def _current_relay_version(self) -> str:
+        ok, _http, data = await asyncio.to_thread(self._call_control, "status", 3.0)
+        if not ok or not isinstance(data, dict):
+            return ""
+        for key in ("relay_version", "desktop_version", "version"):
+            val = str(data.get(key) or "").strip()
+            if val:
+                return val
+        return ""
+
+    async def _stop_for_upgrade(self) -> dict[str, Any]:
+        """升级前先调用 stop 安全停止采集，确认停采后按目录与进程树彻底关闭驻留进程。"""
+        pids = await asyncio.to_thread(self._find_upgrade_pids)
+        await asyncio.to_thread(self._call_control, "stop", 15.0)
+        # /api/agent/relay/stop 仅停止采集、控制中心进程继续驻留：
+        # 轮询最多 8 秒确认采集已安全停止（或进程已自行退出），无需白等 30 秒超时。
+        stop_wait = time.monotonic() + min(8.0, self._stop_timeout)
+        while time.monotonic() < stop_wait:
+            if not await asyncio.to_thread(self._find_upgrade_pids):
+                await asyncio.sleep(1.0)
+                return {"ok": True}
+            ok, _http, data = await asyncio.to_thread(self._call_control, "status", 2.0)
+            if not ok:
+                break
+            state = str((data or {}).get("relay_state") or "").strip().lower()
+            if state in _IDLE_STATES:
+                break
+            await asyncio.sleep(0.4)
+        denied = await self._kill_relay_pids()
+        if await self._wait_pids_gone(6.0):
+            await asyncio.sleep(1.2)
+            return {"ok": True}
+        left = await asyncio.to_thread(self._find_upgrade_pids)
+        if denied:
+            return _err(
+                "stop_access_denied",
+                f"无权限关闭监听进程 {denied}（可能监听程序以管理员身份运行而 vm_agent 为普通权限）",
+            )
+        return _err(
+            "stop_timeout",
+            f"监听程序未能在升级前完全退出（残留 PID: {left}）",
+        )
+
+    async def _wait_pids_gone(self, timeout: float) -> bool:
+        deadline = time.monotonic() + max(1.0, timeout)
+        while time.monotonic() < deadline:
+            pids = await asyncio.to_thread(self._find_upgrade_pids)
+            if not pids:
+                return True
+            await asyncio.sleep(0.4)
+        return not bool(await asyncio.to_thread(self._find_upgrade_pids))
+
+    async def _kill_relay_pids(self) -> list[int]:
+        """终止监听程序及其整棵子进程树，返回因权限不足无法终止的 PID 列表。"""
+        denied: list[int] = []
+        pids = await asyncio.to_thread(self._find_upgrade_pids)
+        logger.info("准备关闭监听相关进程树: %s", pids)
+        # 先优雅 terminate（从子到父反序）
+        for pid in reversed(pids):
+            try:
+                psutil.Process(pid).terminate()
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                if pid not in denied:
+                    denied.append(pid)
+                logger.warning("terminate 监听进程被拒绝访问 pid=%s", pid)
+        await asyncio.sleep(1.2)
+        # 仍存活的强制 kill + Windows taskkill /T /F 兜底
+        still = await asyncio.to_thread(self._find_upgrade_pids)
+        for pid in reversed(still):
+            try:
+                psutil.Process(pid).kill()
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                if pid not in denied:
+                    denied.append(pid)
+                logger.warning("kill 监听进程被拒绝访问 pid=%s", pid)
+            if os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(pid)],
+                        capture_output=True,
+                        timeout=5,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+        self._launched_pid = None
+        await self._wait_pids_gone(5.0)
+        await asyncio.sleep(1.0)
+        # 复检确实仍活着的 denied PID
+        alive_set = set(await asyncio.to_thread(self._find_upgrade_pids))
+        return [p for p in denied if p in alive_set]
+
+    async def _relaunch_after_upgrade(self, was_listening: bool, was_paused: bool) -> dict[str, Any]:
+        launched = await asyncio.to_thread(self._launch_process)
+        if not launched.get("ok"):
+            return launched
+        ready = await self._wait_relay_ready(30.0)
+        if not ready.get("ok"):
+            return ready
+        if was_listening:
+            started = await self._begin_listening()
+            if not started.get("ok"):
+                return started
+            return started
+        if was_paused:
+            started = await self._begin_listening()
+            if started.get("ok"):
+                paused = await self._pause()
+                if paused.get("ok"):
+                    return paused
+            return started if not started.get("ok") else ready
+        return ready
+
+    async def _wait_relay_ready(self, timeout: float) -> dict[str, Any]:
+        deadline = time.monotonic() + max(5.0, timeout)
+        last_message = "新版监听程序启动后控制接口未就绪"
+        while time.monotonic() < deadline:
+            pids = await asyncio.to_thread(self._find_pids)
+            if not pids:
+                last_message = "新版监听程序启动后进程已退出"
+                await asyncio.sleep(0.5)
+                continue
+            ok, http, data = await asyncio.to_thread(self._call_control, "status", 3.0)
+            if ok:
+                state = str(data.get("relay_state") or "").strip().lower()
+                return {
+                    "ok": True,
+                    "code": "ready",
+                    "message": "监听程序已就绪",
+                    "relay_state": state or "idle",
+                }
+            if http == 404:
+                return _err("status_api_missing", "监听程序未提供状态接口 /api/agent/relay/status")
+            last_message = str(data.get("message") or last_message)
+            await asyncio.sleep(0.5)
+        return _err("ready_timeout", last_message)
 
     async def _start_or_resume(self) -> dict[str, Any]:
         """拉起控制中心后，再调监听程序内部的「开始监听」。"""
@@ -372,6 +686,68 @@ class RelayController:
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
         return found
+
+    def _find_upgrade_pids(self) -> list[int]:
+        """升级专用进程查找：除配置进程名外，额外按 relay.workdir 目录归属与子进程树全量扫描。"""
+        self_pid = os.getpid()
+        found: list[int] = list(self._find_pids())
+        seen = set(found)
+
+        workdir_norm = ""
+        if self._workdir:
+            try:
+                workdir_norm = os.path.normcase(str(Path(self._workdir).resolve())).rstrip("\\/") + "\\"
+            except OSError:
+                workdir_norm = os.path.normcase(self._workdir).rstrip("\\/") + "\\"
+
+        start_exe_name = ""
+        if self._start_cmd:
+            start_exe_name = Path(self._start_cmd[0]).name.lower()
+
+        if workdir_norm or start_exe_name:
+            for proc in psutil.process_iter(["pid", "name", "exe", "cwd", "cmdline"]):
+                try:
+                    pid = int(proc.info.get("pid") or 0)
+                    if not pid or pid == self_pid or pid in seen:
+                        continue
+                    matched = False
+                    name = str(proc.info.get("name") or "").strip().lower()
+                    if start_exe_name and name == start_exe_name:
+                        matched = True
+                    if not matched and workdir_norm:
+                        exe = str(proc.info.get("exe") or "").strip()
+                        cwd = str(proc.info.get("cwd") or "").strip()
+                        cmdline = " ".join(str(x) for x in (proc.info.get("cmdline") or []))
+                        for candidate in (exe, cwd):
+                            if candidate:
+                                norm_c = os.path.normcase(candidate).rstrip("\\/") + "\\"
+                                if norm_c.startswith(workdir_norm):
+                                    matched = True
+                                    break
+                        if not matched and cmdline and workdir_norm.rstrip("\\") in os.path.normcase(cmdline):
+                            matched = True
+                    if matched:
+                        found.append(pid)
+                        seen.add(pid)
+                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                    continue
+
+        # 递归展开所有子进程（如 OCRS_WC.exe 拉起的 app/ 内嵌 python/worker 进程）
+        expanded: list[int] = []
+        expanded_seen: set[int] = set()
+        for pid in found:
+            if pid not in expanded_seen and pid != self_pid:
+                expanded.append(pid)
+                expanded_seen.add(pid)
+            try:
+                for child in psutil.Process(pid).children(recursive=True):
+                    cpid = int(child.pid)
+                    if cpid != self_pid and cpid not in expanded_seen:
+                        expanded.append(cpid)
+                        expanded_seen.add(cpid)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return expanded
 
     def _call_control(
         self,
