@@ -49,8 +49,10 @@ def is_preserved_name(name: str, extra_patterns: Iterable[str] = ()) -> bool:
     return any(fnmatch.fnmatch(lower, pat.lower()) for pat in patterns)
 
 
-def safe_extract_zip(zip_path: Path, staging_dir: Path) -> Path:
-    """防路径穿越解压；若 zip 只有一层目录则展开到 staging 根。"""
+def safe_extract_zip(
+    zip_path: Path, staging_dir: Path, *, expected_exe: str = ""
+) -> Path:
+    """防路径穿越解压；自动剥离最多 3 层单目录外壳，并强制校验入口可执行文件存在。"""
     if staging_dir.exists():
         shutil.rmtree(staging_dir, ignore_errors=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -66,14 +68,26 @@ def safe_extract_zip(zip_path: Path, staging_dir: Path) -> Path:
                 raise RuntimeError(f"升级包路径越界: {member.filename}")
         zf.extractall(staging_root)
 
-    children = [p for p in staging_root.iterdir()]
-    if len(children) == 1 and children[0].is_dir():
-        nested = children[0]
-        for item in list(nested.iterdir()):
-            shutil.move(str(item), str(staging_root / item.name))
-        nested.rmdir()
-    if not any(staging_root.iterdir()):
+    # 循环剥离单目录外壳（最多 3 层），兼容打包时外面套了一层或多层文件夹的情况
+    for _ in range(3):
+        if expected_exe and (staging_root / expected_exe).is_file():
+            break
+        children = [p for p in staging_root.iterdir()]
+        if len(children) == 1 and children[0].is_dir():
+            nested = children[0]
+            for item in list(nested.iterdir()):
+                shutil.move(str(item), str(staging_root / item.name))
+            nested.rmdir()
+        else:
+            break
+
+    top_names = sorted(p.name for p in staging_root.iterdir())
+    if not top_names:
         raise RuntimeError("升级包解压后是空目录")
+    if expected_exe and not (staging_root / expected_exe).is_file():
+        raise RuntimeError(
+            f"升级包目录结构不匹配：根目录缺少 {expected_exe}（当前解压顶层：{top_names[:10]}）"
+        )
     return staging_root
 
 
@@ -84,6 +98,7 @@ def download_and_stage_ocrswc(
     sha256: str,
     size_bytes: int = 0,
     token: str = "",
+    expected_exe: str = "",
     on_progress: Callable[[int], None] | None = None,
 ) -> Path:
     """从宿主机 18766 流式下载 ocrswc zip，校验 SHA256 并解压到 staging。"""
@@ -103,7 +118,7 @@ def download_and_stage_ocrswc(
     if zip_path.is_file() and sha256_file(zip_path) == expected:
         if on_progress:
             on_progress(100)
-        return safe_extract_zip(zip_path, staging_dir)
+        return safe_extract_zip(zip_path, staging_dir, expected_exe=expected_exe)
 
     existing = part_path.stat().st_size if part_path.is_file() else 0
     if size_bytes > 0 and existing > size_bytes:
@@ -161,7 +176,7 @@ def download_and_stage_ocrswc(
         raise RuntimeError(f"SHA256 校验失败（期望 {expected[:12]}…，实际 {actual[:12]}…）")
 
     part_path.replace(zip_path)
-    return safe_extract_zip(zip_path, staging_dir)
+    return safe_extract_zip(zip_path, staging_dir, expected_exe=expected_exe)
 
 
 def backup_workdir(workdir: Path, extra_patterns: Iterable[str] = ()) -> Path:

@@ -163,6 +163,7 @@ class RelayController:
                     loop,
                 )
 
+            expected_exe = Path(self._start_cmd[0]).name if self._start_cmd else ""
             staging_dir = await asyncio.to_thread(
                 download_and_stage_ocrswc,
                 version=version,
@@ -170,9 +171,16 @@ class RelayController:
                 sha256=sha256,
                 size_bytes=size_bytes,
                 token=token,
+                expected_exe=expected_exe,
                 on_progress=_progress,
             )
-            logger.info("监听升级包下载与 SHA256 校验通过: version=%s staging=%s", version, staging_dir)
+            top_items = sorted(p.name for p in staging_dir.iterdir())
+            logger.info(
+                "监听升级包下载与 SHA256 校验通过: version=%s staging=%s top=%s",
+                version,
+                staging_dir,
+                top_items,
+            )
             await _emit("verifying", 100)
         except Exception as exc:  # noqa: BLE001
             msg = str(exc) or "下载或校验监听升级包失败"
@@ -212,6 +220,8 @@ class RelayController:
             await asyncio.to_thread(backup_workdir, workdir, self._upgrade_preserve)
             await asyncio.to_thread(apply_staging, staging_dir, workdir, self._upgrade_preserve)
             replaced = True
+            after_items = sorted(p.name for p in workdir.iterdir())
+            logger.info("监听程序文件替换完成: workdir=%s items=%s", workdir, after_items)
         except Exception as exc:  # noqa: BLE001
             msg = f"替换监听程序文件失败：{exc}"
             logger.exception(msg)
