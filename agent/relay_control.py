@@ -80,6 +80,19 @@ class RelayController:
         """探测监听程序是否在本机运行（心跳使用，不阻塞）。"""
         return bool(self._find_pids())
 
+    async def ensure_process_started(self) -> dict[str, Any]:
+        """仅确保 ocrswc 进程已拉起，不立即发送「开始监听」指令（供开机编排按序启动）。"""
+        async with self._op_lock:
+            pids = await asyncio.to_thread(self._find_pids)
+            if pids:
+                return {
+                    "ok": True,
+                    "code": "already_running",
+                    "message": f"监听程序进程已在运行 (pids={pids})",
+                    "relay_state": "running",
+                }
+            return await asyncio.to_thread(self._launch_process)
+
     async def handle_command(self, cmd_type: str) -> dict[str, Any]:
         """串行执行监听控制指令，并发请求直接返回 busy。"""
         if self._op_lock.locked():

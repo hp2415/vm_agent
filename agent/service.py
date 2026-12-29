@@ -18,6 +18,7 @@ from typing import Any
 from pathlib import Path
 
 from __version__ import __version__ as AGENT_VERSION
+from agent.boot_sequence import BootSequenceRunner
 from agent.load_sim import DEFAULT_CPU_PERCENT, DEFAULT_MEMORY_MB, GuestLoad
 from agent.mapper import sessions_to_snapshot, wx_message_to_event
 from agent.metrics import HealthLog, ResourceSampler, sample_line
@@ -119,6 +120,7 @@ class AgentService:
         self._load: GuestLoad | None = None
         self._sampler = ResourceSampler()
         self._relay = RelayController(config)
+        self._boot_seq = BootSequenceRunner(config, self._relay, self._stop)
         log_dir = health_dir or Path.cwd()
         self._health_log = HealthLog(log_dir / "agent-health.log")
         atexit.register(self._note_exit)
@@ -129,6 +131,9 @@ class AgentService:
     async def run_forever(self) -> None:
         self._loop = asyncio.get_running_loop()
         metrics = asyncio.create_task(self._metrics_loop())
+        boot_seq_task = None
+        if self._boot_seq.enabled:
+            boot_seq_task = asyncio.create_task(self._boot_seq.run())
         workload = None
         if self._workload:
             workload = asyncio.create_task(self._workload_loop())
@@ -193,6 +198,7 @@ class AgentService:
 
         metrics.cancel()
         await self._cancel_task(metrics)
+        await self._cancel_task(boot_seq_task)
         await self._cancel_task(workload)
         if self._load is not None:
             self._load.stop()

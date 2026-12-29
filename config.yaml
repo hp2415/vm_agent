@@ -49,3 +49,25 @@ relay:
   stop_timeout_sec: 30
   # 升级时额外保留的工作目录顶层名称或通配符；默认已保留配置、数据库、data、logs。
   upgrade_preserve: []
+
+# 访客机开机应用拉起编排：严格按 NVDA -> ocrswc -> 微信 顺序拉起；
+# 打开微信后等待 listen_delay_sec 秒（默认 60 秒）再自动向 ocrswc 发送「启动监听」指令。
+boot_sequence:
+  # 省略此项时，只要上面配置了 relay.start_cmd 即自动启用
+  enabled: true
+  initial_delay_sec: 5
+  # 1) NVDA（后续不需要时把 enable_nvda 设为 false 即可跳过）
+  enable_nvda: true
+  nvda_cmd: []
+  nvda_process_names: ["nvda.exe"]
+  after_nvda_sec: 5
+  # 2) ocrswc（复用上方 relay.start_cmd 与 relay.process_names，先只拉起进程）
+  enable_ocrswc: true
+  after_ocrswc_sec: 5
+  # 3) 微信（留空自动探测 Weixin.exe / WeChat.exe 常见路径与注册表）
+  enable_wechat: true
+  wechat_cmd: []
+  wechat_process_names: ["Weixin.exe", "WeChat.exe"]
+  # 4) 打开微信后等待多少秒再自动向 ocrswc 发启动监听指令
+  listen_delay_sec: 60
+  auto_start_listen: true
