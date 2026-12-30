@@ -138,6 +138,32 @@ def _launch_detached(cmd: list[str], label: str) -> int | None:
         logger.info("[boot_seq] 已拉起 %s pid=%s cmd=%s", label, proc.pid, cmd)
         return proc.pid
     except OSError as exc:
+        # WinError 740（请求的操作需要提升）：NVDA 等带 uiAccess="true" 清单的程序
+        # 不能用 CreateProcess 直接拉起，改走 ShellExecuteW("open") 由系统外壳正常启动。
+        if os.name == "nt" and getattr(exc, "winerror", None) == 740:
+            try:
+                import ctypes
+
+                params = subprocess.list2cmdline(cmd[1:]) if len(cmd) > 1 else ""
+                ret = ctypes.windll.shell32.ShellExecuteW(
+                    None, "open", cmd[0], params or None, cwd, 1
+                )
+                if int(ret) > 32:
+                    logger.info(
+                        "[boot_seq] 已通过 ShellExecuteW 拉起 %s cmd=%s",
+                        label,
+                        cmd,
+                    )
+                    return 0
+                logger.warning(
+                    "[boot_seq] ShellExecuteW 拉起 %s 失败 code=%s cmd=%s",
+                    label,
+                    ret,
+                    cmd,
+                )
+            except Exception as shell_exc:  # noqa: BLE001
+                logger.warning("[boot_seq] ShellExecuteW 拉起 %s 异常: %s", label, shell_exc)
+            return None
         logger.warning("[boot_seq] 拉起 %s 失败: %s", label, exc)
         return None
 
