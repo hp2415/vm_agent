@@ -109,6 +109,18 @@ _QT_TO_VK = {
 }
 
 
+def _send_cad() -> None:
+    """触发访客机 Ctrl+Alt+Del（需系统支持 SoftwareSASGeneration 或服务权限）。"""
+    try:
+        sas = ctypes.WinDLL("sas.dll")
+        sas.SendSAS.argtypes = [ctypes.c_bool]
+        sas.SendSAS.restype = None
+        sas.SendSAS(False)
+        logger.info("已通过 sas.dll SendSAS 发送 Ctrl+Alt+Del")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("SendSAS 发送 Ctrl+Alt+Del 失败（非 VNC 硬件键盘模式受 Windows 安全策略限制）: %s", exc)
+
+
 def handle_input(payload: dict[str, Any]) -> None:
     action = payload.get("action") or ""
     try:
@@ -139,6 +151,8 @@ def handle_input(payload: dict[str, Any]) -> None:
                 float(payload.get("y", 0)),
                 data=delta,
             )
+        elif action == "ctrl_alt_del":
+            _send_cad()
         elif action in ("key_down", "key_up"):
             native = int(payload.get("native") or 0)
             qt_key = int(payload.get("key") or 0)
